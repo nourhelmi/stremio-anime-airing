@@ -1,6 +1,9 @@
-import type { Season } from './season';
+import type { Season } from './season.ts';
 
 const ENDPOINT = 'https://graphql.anilist.co';
+/** AniList allows 30 req/min (degraded mode); stay under it with even spacing. */
+const MIN_GAP_MS = 2_100;
+const MAX_ATTEMPTS = 4;
 
 export type MediaFormat = 'TV' | 'TV_SHORT' | 'MOVIE' | 'SPECIAL' | 'OVA' | 'ONA' | 'MUSIC';
 export type MediaStatus = 'FINISHED' | 'RELEASING' | 'NOT_YET_RELEASED' | 'CANCELLED' | 'HIATUS';
@@ -24,10 +27,13 @@ export interface Media {
 	nextAiringEpisode: { episode: number; airingAt: number } | null;
 }
 
-export interface MediaDetail extends Media {
+/** What a detail page needs beyond the catalog fields. */
+export interface MediaExtras {
 	trailer: { id: string; site: string } | null;
 	streamingEpisodes: { title: string | null; thumbnail: string | null }[];
 }
+
+export type MediaDetail = Media & MediaExtras;
 
 export interface Airing {
 	episode: number;
@@ -53,18 +59,31 @@ export class AniListError extends Error {
 	override name = 'AniListError';
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+let nextSlot = 0;
+
 async function gql<T>(query: string, variables: Record<string, unknown> = {}): Promise<T> {
-	const res = await fetch(ENDPOINT, {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'stremio-anime-airing/1.0' },
-		body: JSON.stringify({ query, variables }),
-	});
-	const body = (await res.json().catch(() => null)) as { data?: T; errors?: { message: string }[] } | null;
-	if (!res.ok || !body?.data) {
+	for (let attempt = 1; ; attempt++) {
+		const wait = nextSlot - Date.now();
+		nextSlot = Math.max(nextSlot, Date.now()) + MIN_GAP_MS;
+		if (wait > 0) await sleep(wait);
+
+		const res = await fetch(ENDPOINT, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+			body: JSON.stringify({ query, variables }),
+		});
+		const body = (await res.json().catch(() => null)) as { data?: T; errors?: { message: string }[] } | null;
+		if (res.ok && body?.data) return body.data;
+
 		const detail = body?.errors?.map((e) => e.message).join('; ') ?? res.statusText;
-		throw new AniListError(`AniList ${res.status}: ${detail}`);
+		const retryable = res.status === 429 || res.status >= 500;
+		if (!retryable || attempt >= MAX_ATTEMPTS) throw new AniListError(`AniList ${res.status}: ${detail}`);
+		const retryAfter = Number(res.headers.get('retry-after'));
+		const backoff = (Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 30 * attempt) * 1000;
+		console.warn(`AniList ${res.status}, retrying in ${backoff / 1000}s (${attempt}/${MAX_ATTEMPTS - 1})`);
+		nextSlot = Date.now() + backoff;
 	}
-	return body.data;
 }
 
 type Paged<K extends string, T> = { pageInfo: { hasNextPage: boolean } } & { [P in K]: T[] };
@@ -80,17 +99,16 @@ async function pagedQuery<K extends 'media' | 'airingSchedules', T>(opts: {
 	varDefs?: string;
 	variables?: Record<string, unknown>;
 	pages: number;
-	perPage?: number;
+	/** Set false where the cap is the point (e.g. "top 100 trending"). */
+	warnTruncated?: boolean;
 }): Promise<T[]> {
-	const perPage = opts.perPage ?? 50;
 	const aliases = Array.from({ length: opts.pages }, (_, i) => `p${i + 1}`);
 	const body = aliases
-		.map((a, i) => `${a}: Page(page: ${i + 1}, perPage: ${perPage}) { pageInfo { hasNextPage } ${opts.field}(${opts.args}) { ${opts.selection} } }`)
+		.map((a, i) => `${a}: Page(page: ${i + 1}, perPage: 50) { pageInfo { hasNextPage } ${opts.field}(${opts.args}) { ${opts.selection} } }`)
 		.join('\n');
 	const vars = opts.varDefs ? `(${opts.varDefs})` : '';
 	const data = await gql<Record<string, Paged<K, T>>>(`query${vars} { ${body} }`, opts.variables);
-	const last = data[aliases[aliases.length - 1]!];
-	if (last?.pageInfo.hasNextPage) console.warn(`${opts.field}: more than ${opts.pages * perPage} results, truncated`);
+	if (opts.warnTruncated !== false && data[aliases.at(-1)!]?.pageInfo.hasNextPage) console.warn(`${opts.field}(${opts.args}): truncated at ${opts.pages * 50}`);
 	return aliases.flatMap((a) => data[a]?.[opts.field] ?? []);
 }
 
@@ -110,9 +128,10 @@ export const fetchTrendingAiring = (): Promise<Media[]> =>
 		args: 'type: ANIME, status: RELEASING, isAdult: false, sort: TRENDING_DESC',
 		selection: MEDIA_FIELDS,
 		pages: 2,
+		warnTruncated: false,
 	});
 
-/** Every episode broadcast in [from, to], newest first. */
+/** Every episode broadcast in (from, to), newest first. */
 export const fetchAiredBetween = (from: number, to: number): Promise<AiringWithMedia[]> =>
 	pagedQuery<'airingSchedules', AiringWithMedia>({
 		field: 'airingSchedules',
@@ -123,31 +142,44 @@ export const fetchAiredBetween = (from: number, to: number): Promise<AiringWithM
 		pages: 6,
 	});
 
-export type MediaRef = { anilist: number } | { mal: number };
+/** AniList caps a nested airingSchedule at 25 nodes (oldest first). */
+const NESTED_AIRINGS = 25;
 
-const DETAIL_FIELDS = `${MEDIA_FIELDS} trailer { id site } streamingEpisodes { title thumbnail }`;
-const AIRINGS = (idVar: string) =>
-	`Page(perPage: 50) { airingSchedules(mediaId: ${idVar}, sort: EPISODE_DESC) { episode airingAt } }`;
-
-const notFoundAsNull = (err: unknown): null => {
-	// AniList answers 404 for an unknown id: "no such show", not an outage.
-	if (err instanceof AniListError && err.message.startsWith('AniList 404')) return null;
-	throw err;
-};
-
-/** One media plus its latest 50 airings (newest first) for episode dates. */
-export async function fetchMediaDetail(ref: MediaRef): Promise<{ media: MediaDetail; airings: Airing[] } | null> {
-	type Data = { Media: MediaDetail | null; Page: { airingSchedules: Airing[] } };
-	if ('anilist' in ref) {
-		const data = await gql<Data>(
-			`query($id: Int) { Media(id: $id, type: ANIME) { ${DETAIL_FIELDS} } ${AIRINGS('$id')} }`,
-			{ id: ref.anilist },
-		).catch(notFoundAsNull);
-		return data?.Media ? { media: data.Media, airings: data.Page.airingSchedules } : null;
+/**
+ * Trailer, episode titles and airing dates for many shows: 50 shows per request,
+ * plus one top-up request for long runners whose nested schedule got capped.
+ */
+export async function fetchDetails(
+	ids: readonly number[],
+	nowSec: number,
+): Promise<Map<number, { extras: MediaExtras; airings: Airing[] }>> {
+	type Row = MediaExtras & { id: number; airingSchedule: { nodes: Airing[] } };
+	const out = new Map<number, { extras: MediaExtras; airings: Airing[] }>();
+	for (let i = 0; i < ids.length; i += 50) {
+		const batch = ids.slice(i, i + 50);
+		const { Page } = await gql<{ Page: { media: Row[] } }>(
+			`query($ids: [Int]) { Page(perPage: 50) { media(id_in: $ids, type: ANIME) {
+				id trailer { id site } streamingEpisodes { title thumbnail }
+				airingSchedule(perPage: ${NESTED_AIRINGS}, notYetAired: false) { nodes { episode airingAt } }
+			} } }`,
+			{ ids: batch },
+		);
+		for (const { id, trailer, streamingEpisodes, airingSchedule } of Page.media) {
+			out.set(id, { extras: { trailer, streamingEpisodes }, airings: airingSchedule.nodes });
+		}
 	}
-	const head = await gql<Pick<Data, 'Media'>>(
-		`query($id: Int) { Media(idMal: $id, type: ANIME) { id } }`,
-		{ id: ref.mal },
-	).catch(notFoundAsNull);
-	return head?.Media ? fetchMediaDetail({ anilist: head.Media.id }) : null;
+
+	const capped = [...out].filter(([, d]) => d.airings.length >= NESTED_AIRINGS).map(([id]) => id);
+	if (capped.length) {
+		const recent = await pagedQuery<'airingSchedules', Airing & { mediaId: number }>({
+			field: 'airingSchedules',
+			args: 'mediaId_in: $ids, airingAt_greater: $from, airingAt_lesser: $to, sort: TIME_DESC',
+			selection: 'mediaId episode airingAt',
+			varDefs: '$ids: [Int], $from: Int, $to: Int',
+			variables: { ids: capped, from: nowSec - 60 * 24 * 60 * 60, to: nowSec },
+			pages: 4,
+		});
+		for (const { mediaId, episode, airingAt } of recent) out.get(mediaId)?.airings.push({ episode, airingAt });
+	}
+	return out;
 }

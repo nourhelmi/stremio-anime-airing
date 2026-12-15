@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import type { Airing, MediaDetail } from '../src/anilist';
-import { page, PAGE_SIZE } from '../src/catalogs';
-import { ago, airedPreview, lastAiredEpisode, latestPerShow, meta, plainText, videos } from '../src/present';
-import { parseRoute } from '../src/routes';
-import { nextSeason, seasonAt } from '../src/season';
-import type { MetaPreview } from '../src/stremio';
+import type { Airing, MediaDetail } from '../src/anilist.ts';
+import { CATALOG_IDS, isListed, page, PAGE_SIZE, type CatalogId } from '../src/catalogs.ts';
+import { ago, airedPreview, lastAiredEpisode, latestPerShow, meta, plainText, videos } from '../src/present.ts';
+import { nextSeason, seasonAt } from '../src/season.ts';
+import { MANIFEST, renderSite } from '../src/site.ts';
+import type { MetaPreview } from '../src/stremio.ts';
 
 const media = (over: Partial<MediaDetail> = {}): MediaDetail => ({
 	id: 1,
@@ -39,26 +39,6 @@ describe('season', () => {
 	it('rolls the year after fall', () => {
 		expect(nextSeason({ season: 'FALL', year: 2026 })).toEqual({ season: 'WINTER', year: 2027 });
 		expect(nextSeason({ season: 'SUMMER', year: 2026 })).toEqual({ season: 'FALL', year: 2026 });
-	});
-});
-
-describe('routes', () => {
-	it('parses Stremio resource paths', () => {
-		expect(parseRoute('/manifest.json')).toEqual({ kind: 'manifest' });
-		expect(parseRoute('/meta/series/kitsu%3A50562.json')).toEqual({ kind: 'meta', type: 'series', id: 'kitsu:50562' });
-		expect(parseRoute('/meta/series/kitsu:50562.json')).toEqual({ kind: 'meta', type: 'series', id: 'kitsu:50562' });
-		const r = parseRoute('/catalog/series/anime-new-episodes/genre=Slice%20of%20Life&skip=100.json');
-		expect(r?.kind).toBe('catalog');
-		if (r?.kind !== 'catalog') throw new Error('unreachable');
-		expect(r.id).toBe('anime-new-episodes');
-		expect(r.extra.get('genre')).toBe('Slice of Life');
-		expect(r.extra.get('skip')).toBe('100');
-		expect(parseRoute('/catalog/series/anime-trending.json')).toMatchObject({ kind: 'catalog', id: 'anime-trending' });
-	});
-	it('rejects junk', () => {
-		expect(parseRoute('/stream/series/kitsu:1:1.json')).toBeNull();
-		expect(parseRoute('/meta/series/kitsu:1/extra.json')).toBeNull();
-		expect(parseRoute('/meta/series/%E0%A4%A.json')).toBeNull();
 	});
 });
 
@@ -126,6 +106,22 @@ describe('present', () => {
 	});
 });
 
+describe('listing rules', () => {
+	const now = Date.UTC(2026, 11, 16) / 1000;
+	const m = (popularity: number, year: number, isAdult = false) => ({ popularity, startDate: { year }, isAdult });
+	it('keeps fresh niche shows but drops old niche long-runners', () => {
+		expect(isListed(m(2044, 2026), now, 1000)).toBe(true); // a new seasonal show
+		expect(isListed(m(2591, 1969), now, 1000)).toBe(false); // Sazae-san
+		expect(isListed(m(8212, 2005), now, 1000)).toBe(false); // Doraemon
+		expect(isListed(m(300_000, 1999), now, 1000)).toBe(true); // One Piece
+	});
+	it('applies the popularity floor and hides adult entries', () => {
+		expect(isListed(m(500, 2026), now, 1000)).toBe(false);
+		expect(isListed(m(500, 2027), now)).toBe(true); // next season: no floor
+		expect(isListed(m(50_000, 2026, true), now)).toBe(false);
+	});
+});
+
 describe('catalog paging', () => {
 	const items: MetaPreview[] = Array.from({ length: 250 }, (_, i) => ({
 		id: `kitsu:${i}`,
@@ -142,5 +138,45 @@ describe('catalog paging', () => {
 		const action = page(items, { genre: 'Action', skip: 100 });
 		expect(action).toHaveLength(25);
 		expect(action.every((m) => m.genres?.includes('Action'))).toBe(true);
+	});
+});
+
+describe('static site', () => {
+	const tile = (i: number, genres: string[]): MetaPreview => ({ id: `kitsu:${i}`, type: 'series', name: String(i), genres });
+	const big = Array.from({ length: 150 }, (_, i) => tile(i, i < 120 ? ['Slice of Life'] : ['Action']));
+	const catalogs = Object.fromEntries(CATALOG_IDS.map((id) => [id, [] as MetaPreview[]])) as Record<CatalogId, MetaPreview[]>;
+	catalogs['anime-this-season'] = big;
+	const files = renderSite({
+		catalogs,
+		metas: [{ id: 'kitsu:7', type: 'movie', name: 'Film' }, { id: 'kitsu:8', type: 'series', name: 'Show', videos: [] }],
+		builtAt: new Date(0),
+	});
+	const read = (path: string) => {
+		const body = files.get(path);
+		if (body === undefined) throw new Error(`missing ${path}`);
+		return JSON.parse(body) as { metas: MetaPreview[] };
+	};
+
+	it('serves the manifest and every catalog root', () => {
+		expect(JSON.parse(files.get('manifest.json')!)).toEqual(MANIFEST);
+		for (const id of CATALOG_IDS) expect(read(`catalog/series/${id}.json`).metas).toBeInstanceOf(Array);
+	});
+	it('pages until a short page, so Stremio never hits a 404', () => {
+		expect(read('catalog/series/anime-this-season.json').metas).toHaveLength(100);
+		expect(read('catalog/series/anime-this-season/skip=100.json').metas).toHaveLength(50);
+		expect(files.has('catalog/series/anime-this-season/skip=200.json')).toBe(false);
+		// an empty catalog still answers its root
+		expect(read('catalog/series/anime-next-season.json').metas).toEqual([]);
+	});
+	it('writes every genre in every spelling and param order', () => {
+		expect(read('catalog/series/anime-this-season/genre=Slice of Life.json').metas).toHaveLength(100);
+		expect(read('catalog/series/anime-this-season/genre=Slice+of+Life.json').metas).toHaveLength(100);
+		expect(read('catalog/series/anime-this-season/genre=Slice+of+Life&skip=100.json').metas).toHaveLength(20);
+		expect(read('catalog/series/anime-this-season/skip=100&genre=Slice of Life.json').metas).toHaveLength(20);
+		expect(read('catalog/series/anime-trending/genre=Mecha.json').metas).toEqual([]);
+	});
+	it('puts metas under their own type', () => {
+		expect(JSON.parse(files.get('meta/movie/kitsu:7.json')!).meta.name).toBe('Film');
+		expect(JSON.parse(files.get('meta/series/kitsu:8.json')!).meta.name).toBe('Show');
 	});
 });

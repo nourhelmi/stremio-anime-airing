@@ -1,6 +1,6 @@
 // Pure AniList → Stremio shaping. No I/O here, so it is all unit-testable.
-import type { Airing, Media, MediaDetail } from './anilist';
-import { kitsuId, kitsuVideoId, type ContentType, type Meta, type MetaPreview, type Video } from './stremio';
+import type { Airing, Media, MediaDetail } from './anilist.ts';
+import { kitsuId, kitsuVideoId, type ContentType, type Meta, type MetaPreview, type Video } from './stremio.ts';
 
 export const contentType = (m: Pick<Media, 'format'>): ContentType => (m.format === 'MOVIE' ? 'movie' : 'series');
 
