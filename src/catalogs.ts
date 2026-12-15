@@ -39,8 +39,9 @@ export const CATALOGS = {
 		name: 'Anime: New Episodes',
 		ttlSec: 10 * 60,
 		async load(now) {
+			// Films show up here too when AniList tracks a TV broadcast slot for them; "Movie · Ep 1" is noise.
 			const airings = latestPerShow(await fetchAiredBetween(now - LATEST_WINDOW_SEC, now)).filter(
-				(a) => !a.media.isAdult && a.media.popularity >= MIN_POPULARITY,
+				(a) => !a.media.isAdult && a.media.format !== 'MOVIE' && a.media.popularity >= MIN_POPULARITY,
 			);
 			const ids = await kitsuIdsFor(airings.map((a) => a.media));
 			return airings.flatMap((a) => {

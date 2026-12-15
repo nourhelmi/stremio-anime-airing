@@ -35,7 +35,10 @@ function json(body: unknown, { maxAge, status = 200 }: { maxAge: number; status?
 		headers: {
 			...CORS,
 			'Content-Type': 'application/json; charset=utf-8',
-			'Cache-Control': maxAge > 0 ? `public, max-age=${maxAge}, stale-while-revalidate=${maxAge * 6}` : 'no-store',
+			// stale-if-error: when AniList rate-limits (30 req/min) during a refresh,
+			// the edge keeps serving the last good copy instead of our 502.
+			'Cache-Control':
+				maxAge > 0 ? `public, max-age=${maxAge}, stale-while-revalidate=${maxAge * 6}, stale-if-error=86400` : 'no-store',
 		},
 	});
 }

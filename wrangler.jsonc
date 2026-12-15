@@ -2,7 +2,7 @@
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "anime-airing",
 	"main": "src/index.ts",
-	"compatibility_date": "2026-12-16",
+	"compatibility_date": "2026-12-01",
 	"workers_dev": true,
 	// Edge-cache responses by their Cache-Control so AniList (30 req/min) is hit
 	// at most once per catalog per TTL per colo.
