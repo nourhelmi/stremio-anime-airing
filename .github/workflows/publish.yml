@@ -3,7 +3,7 @@ name: publish
 on:
   # Off the top of the hour: GitHub drops/delays :00 runs under load.
   schedule:
-    - cron: '7,17,27,37,47,57 * * * *'
+    - cron: '3,13,23,33,43,53 * * * *'
   push:
     branches: [main]
   workflow_dispatch:
